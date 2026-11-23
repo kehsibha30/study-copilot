@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { insertDoc, listDocs, loadDoc, updateDoc } from "../db";
-import { CARDS, TOPICS, cardById, cardsFor, parseAnswer, same, seeded, topicById, type Level, type TopicId } from "./cards";
+import { CARDS, TOPICS, cardById, cardsFor, parseAnswer, readTyped, same, seeded, topicById, type Level, type TopicId } from "./cards";
 import { DRILL_SIZE, QUALIFY_RIGHT, RIGHT_POINTS, WRONG_POINTS, abilityFor, calcFrom, type Mark, type RunResult, type SpeedQ, type SpeedRun } from "./stats";
 import { SET_SIZE, afterAnswer, firstStep, stepOf } from "./ladder";
 import { BANK_TEXT } from "./bank-data";
@@ -18,11 +18,12 @@ const BANK = parseBank(BANK_TEXT);
 if (BANK.problems.length) console.warn(`[speed] ${BANK.problems.length} bank question(s) skipped: ${BANK.problems.map((p) => `#${p.block} ${p.problem}`).join("; ")}`);
 const bankFor = (topic: string): BankQ[] => usable(BANK.questions, process.env.SPEED_BANK_DRAFTS === "1" && process.env.NODE_ENV !== "production").filter((q) => q.topic === topic);
 
-// Marks one answer. Bank questions store the right letter; the rest are typed numbers or fractions.
+// Marks one answer. Bank questions store the right letter; the rest are typed numbers or fractions, with the
+// question's own unit allowed after the number ("30cm" for a question asked in cm).
 export function markOf(q: SpeedQ, said: string): Mark {
   if (!said) return "skipped";
   if (q.opts) return said.toLowerCase() === q.a ? "right" : "wrong";
-  const typed = parseAnswer(said);
+  const typed = readTyped(said, q.q);
   const key = parseAnswer(q.a);
   return typed && key && same(typed, key) ? "right" : "wrong";
 }

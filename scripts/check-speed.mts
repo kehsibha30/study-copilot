@@ -1,6 +1,11 @@
 // Fails if any shortcut card ever gives an answer that differs from the ordinary method.
 // Run: npm run check:speed
-import { CARDS, PHYS_STATS, TOPICS, exampleFor, fmt, parseAnswer, same, seeded, type Level } from "../lib/speed/cards.ts";
+import { CARDS, PHYS_STATS, TOPICS, askedUnit, exampleFor, fmt, parseAnswer, readTyped, same, seeded, type Level } from "../lib/speed/cards.ts";
+
+// A typed unit that matches the question must count; a different one must not (23 Nov 2026: "30cm" was marked wrong).
+const SAY: Record<string, string[]> = { m: ["m", " metres"], cm: ["cm", " cm"], km: [" km"], "km/h": [" km/h", "kmph"], "m/s": ["m/s", " m/s"], s: ["s", " sec", " seconds"], ms: [" ms"], "µs": [" µs", " microseconds"], min: [" min", " minutes"], h: [" h", " hours"], deg: ["°", " degrees"], Pa: [" Pa", "pa"], kPa: [" kPa"], N: [" N"], J: [" J"], kJ: [" kJ"], MJ: [" MJ"], W: [" W"], V: [" V"], A: [" A"], "Ω": [" Ω", " ohm"], Hz: [" Hz"], kHz: [" kHz"], D: [" D", " dioptres"], kWh: [" units", " kWh"], "°C": ["°C", " °"], day: [" days"] };
+const unitCount = new Map<string, number>();
+const noUnit = new Map<string, string>();
 
 let failures = 0;
 const fail = (msg: string) => {
@@ -26,6 +31,18 @@ for (const card of CARDS) {
       if (!same(m.direct, m.short)) fail(`${card.id} L${level} "${m.q}": ordinary ${fmt(m.direct)} vs shortcut ${fmt(m.short)}`);
       const typed = parseAnswer(m.a);
       if (!typed || !same(typed, m.direct)) fail(`${card.id} L${level} "${m.q}": printed answer ${m.a} does not read back as ${fmt(m.direct)}`);
+      const u = askedUnit(m.q);
+      if (card.topic !== "probability") {
+        if (u) unitCount.set(u, (unitCount.get(u) ?? 0) + 1);
+        else if (!noUnit.has(card.id)) noUnit.set(card.id, m.q);
+      }
+      if (u) {
+        for (const w of SAY[u] ?? []) if (!same(readTyped(m.a + w, m.q) ?? [0, 0], m.direct)) fail(`${card.id} L${level} "${m.q}": "${m.a}${w}" not accepted`);
+        const other = u === "cm" ? " m" : " cm";
+        if (readTyped(m.a + other, m.q)) fail(`${card.id} L${level} "${m.q}": wrong unit "${m.a}${other}" accepted`);
+      }
+      if (!same(readTyped(m.a, m.q) ?? [0, 0], m.direct)) fail(`${card.id} L${level}: bare number ${m.a} not accepted`);
+      if (readTyped(m.a + "xyz", m.q)) fail(`${card.id} L${level}: junk after the number accepted`);
       if (!m.q || !m.how || /NaN|undefined|Infinity/.test(m.q + m.how + m.a)) fail(`${card.id} L${level}: bad text in "${m.q}" / "${m.how}" / "${m.a}"`);
       if (!card.topic) fail(`${card.id}: no topic`);
       if (m.direct[0] <= 0 && card.topic !== "profit-loss") fail(`${card.id} L${level} "${m.q}": negative answer ${m.a}`);
@@ -52,6 +69,8 @@ for (const t of TOPICS) {
 }
 if (PHYS_STATS.fallbacks > 0) fail(`${PHYS_STATS.fallbacks} physics questions fell back to the plain default (numbers never fit)`);
 
+console.log(`\nUnits asked: ${[...unitCount].map(([u, n]) => `${u} ${n}`).join(", ")}`);
+console.log(`Cards with no unit found (bare numbers only), one example each:\n${[...noUnit].map(([id, q]) => `  ${id}: ${q}`).join("\n")}`);
 const per = TOPICS.map((t) => `${t.label}: ${CARDS.filter((c) => c.topic === t.id).length}`);
 console.log(rows.join("\n"));
 console.log(`\n${CARDS.length} cards, ${per.join(", ")}`);

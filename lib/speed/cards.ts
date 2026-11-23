@@ -65,6 +65,73 @@ export function parseAnswer(raw: string): Rat | null {
   return null;
 }
 
+// ---------- units typed after the number ----------
+// A student who writes "30 cm" for a question asked in cm is right (23 Nov 2026: a Light set marked six such answers
+// wrong). A unit is accepted only when it is the one the question asks for; a different unit ("0.3 m" for cm) stays wrong.
+const UNIT_WORDS: Record<string, string[]> = {
+  m: ["m", "metre", "metres", "meter", "meters", "mtr", "mtrs"],
+  cm: ["cm", "cms", "centimetre", "centimetres", "centimeter", "centimeters"],
+  km: ["km", "kms", "kilometre", "kilometres", "kilometer", "kilometers"],
+  "km/h": ["km/h", "km/hr", "kmph", "kmh", "kmperhour", "kilometresperhour", "kilometersperhour"],
+  "m/s": ["m/s", "m/sec", "mps", "metrespersecond", "meterspersecond", "mpersecond"],
+  s: ["s", "sec", "secs", "second", "seconds"],
+  ms: ["ms", "millisecond", "milliseconds"],
+  "µs": ["µs", "μs", "us", "microsecond", "microseconds"],
+  min: ["min", "mins", "minute", "minutes"],
+  h: ["h", "hr", "hrs", "hour", "hours"],
+  deg: ["°", "deg", "degree", "degrees"],
+  Pa: ["pa", "pascal", "pascals"],
+  kPa: ["kpa", "kilopascal", "kilopascals"],
+  N: ["n", "newton", "newtons"],
+  J: ["j", "joule", "joules"],
+  kJ: ["kj", "kilojoule", "kilojoules"],
+  MJ: ["mj", "megajoule", "megajoules"],
+  W: ["w", "watt", "watts"],
+  V: ["v", "volt", "volts"],
+  A: ["a", "amp", "amps", "ampere", "amperes"],
+  "Ω": ["ω", "Ω", "ohm", "ohms"],
+  Hz: ["hz", "hertz"],
+  kHz: ["khz", "kilohertz"],
+  D: ["d", "dioptre", "dioptres", "diopter", "diopters"],
+  kWh: ["kwh", "unit", "units"],
+  "°C": ["°c", "degc", "degreec", "degreesc", "celsius", "degreecelsius", "degreescelsius"],
+  day: ["day", "days"],
+};
+const UNIT_OF = new Map<string, string>(Object.entries(UNIT_WORDS).flatMap(([u, ws]) => ws.map((w) => [w.toLowerCase(), u] as [string, string])));
+const unitWord = (w: string) => UNIT_OF.get(w.toLowerCase().replace(/\s+/g, "").replace(/\.$/, ""));
+
+// The unit a question asks for, from "(in cm)", "How many seconds", "into m/s" or "in microseconds", or null.
+export function askedUnit(question: string): string | null {
+  const q = question.toLowerCase();
+  const tries: string[] = [];
+  const inBrackets = q.match(/\(in ([^)]+)\)/);
+  if (inBrackets) tries.push(inBrackets[1], ...inBrackets[1].split(/[,\s]+/).reverse());
+  for (const re of [/how many ([a-zµμ°ω/]+)/, /how many [a-z]+ \(([a-z]+)\)/, /by how many (°c)/, /\binto ([a-zµμ°ω/]+)\.?\s*$/, /\bin ([a-zµμ°ω/]+)\.?(?:\s*\(|\s*$)/]) {
+    const m = q.match(re);
+    if (m) tries.push(m[1]);
+  }
+  for (const t of tries) {
+    const u = unitWord(t);
+    if (u) return u;
+  }
+  return null;
+}
+
+// What the student typed, read against the question: a number, optionally with the question's own unit after it
+// ("30cm", "3 m", "45°", "Rs 1200"). Returns null for anything that is not a number, or carries a different unit.
+export function readTyped(raw: string, question: string): Rat | null {
+  const s = raw.trim().replace(/^(rs\.?|inr)\s*/i, "");
+  const m = s.match(/^(.*\d)\s*([^\d]*)$/);
+  if (!m) return parseAnswer(s);
+  const tail = m[2].replace(/[₹%\s]/g, "").replace(/\.$/, "");
+  if (!tail) return parseAnswer(m[1]);
+  const typedUnit = unitWord(tail);
+  const asked = askedUnit(question);
+  // "°" alone is fine for a °C question.
+  if (!typedUnit || (typedUnit !== asked && !(asked === "°C" && typedUnit === "deg"))) return null;
+  return parseAnswer(m[1]);
+}
+
 // ---------- random numbers (seeded, so a run can be checked again) ----------
 
 export type Rnd = () => number;
