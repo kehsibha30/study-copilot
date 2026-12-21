@@ -1,6 +1,7 @@
 import { stage, summarize, verdict, type Stage, type Summary, type Verdict } from "./grade";
 import { outcome, type Outcome } from "./fix";
-import type { Paper } from "./store";
+import { provenanceOf, trustBadge } from "./consensus";
+import type { Paper, Working } from "./store";
 
 // What the browser is allowed to see. The answer key is never sent before the student submits.
 
@@ -26,6 +27,11 @@ export type QuestionView = {
   whyTempting?: string;
   // Not counted because the student's own choice could also be right.
   disputed?: boolean;
+  figureDescription?: string;
+  provenance?: "book" | "calculation" | "two_ways" | "needs_check" | null;
+  trustBadge?: string | null;
+  working?: Working;
+  competing?: Working[];
 };
 
 export type PaperView = {
@@ -89,6 +95,7 @@ export function paperView(paper: Paper): PaperView {
       fileIndex: isPdf ? 0 : Math.min(Math.max(q.page - 1, 0), paper.files.length - 1),
       cutOff: q.cutOff,
       markDoubt: Boolean(q.markDoubt),
+      figureDescription: q.figureDescription,
     };
     if (!done) return base;
     const entry = paper.key?.[String(q.n)];
@@ -105,6 +112,10 @@ export function paperView(paper: Paper): PaperView {
       why: entry?.why,
       whyTempting: note?.whyTempting,
       disputed: v === "unsure" && (entry?.source === "solved" || entry?.source === "best") && Boolean(note?.disputed),
+      provenance: provenanceOf(entry),
+      trustBadge: trustBadge(provenanceOf(entry)),
+      working: entry?.working,
+      competing: entry?.competing,
     };
   });
 

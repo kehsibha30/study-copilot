@@ -9,10 +9,14 @@
     "lint": "eslint",
     "check:speed": "node --experimental-strip-types scripts/check-speed.mts",
     "check:keys": "node --experimental-strip-types scripts/check-keys.mts",
-    "check:ladder": "node --experimental-strip-types scripts/check-ladder.mts"
+    "check:ladder": "node --experimental-strip-types scripts/check-ladder.mts",
+    "check:solver": "node --experimental-strip-types scripts/check-solver.mts",
+    "test": "npm run check:keys && npm run check:speed && npm run check:ladder && npm run check:solver",
+    "typecheck": "tsc --noEmit"
   },
   "dependencies": {
     "@anthropic-ai/sdk": "^1.8.0",
+    "@google/genai": "^3.12.0",
     "@supabase/supabase-js": "^2.119.0",
     "next": "16.4.6",
     "pdf-lib": "^1.17.1",

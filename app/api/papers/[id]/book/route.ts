@@ -23,7 +23,8 @@ export async function POST(request: Request, ctx: { params: Promise<{ id: string
     return Response.json({ error: "That answer is not one of the options. Pick one of the letters shown." }, { status: 400 });
   }
   const saved = await updatePaper(id, (p) => {
-    p.key = { ...(p.key ?? {}), [String(n)]: { answer: label, source: "printed", book: true } };
+    const prev = p.key?.[String(n)];
+    p.key = { ...(p.key ?? {}), [String(n)]: { answer: label, source: "printed", book: true, provenance: "book", working: prev?.working, confirmed: true } };
     p.reported = p.reported.filter((x) => x !== n);
     const note = p.notes?.find((x) => x.n === n);
     if (note) {

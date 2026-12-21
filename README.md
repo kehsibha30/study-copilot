@@ -19,13 +19,13 @@ Upload a test paper, mark your answers, see your mistakes grouped by idea.
 ## Hosting (Vercel)
 
 Set `ANTHROPIC_API_KEY`, `SUPABASE_URL`, `SUPABASE_SECRET_KEY` and `APP_PASSWORD` in the Vercel project's
-environment variables, then redeploy. Each background step is its own request (the host stops a request
+environment variables, then redeploy. Add `GEMINI_API_KEY` so no-key papers can be checked by two model families. Each background step is its own request (the host stops a request
 after 5 minutes) and the next step is started by a call back to `/api/papers/<id>/continue`.
 
 ## What stage 1 does and does not do
 
 Built: upload (PDF or photos), reading the questions, picking up answers marked on the paper,
-answer grid, answer key (printed key if the paper has one, otherwise two independent AI solves that must agree),
+answer grid, answer key (printed key if the paper has one, otherwise a no-key-first solve with step-by-step working, code checks, and a second model family),
 marks, mistakes grouped by idea, "this looks wrong", continue after a failure.
 Fixing an idea: small steps on the student's own question with a nudge and a hint, a new question to try alone,
 a second go at the other questions from the same idea, and a doubt box.
