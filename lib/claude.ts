@@ -56,6 +56,7 @@ export async function askJson<S extends z.ZodType>(opts: {
   // For work that does not belong to one paper (a self-test): its own instructions, and where its cost goes.
   system?: string;
   onCost?: (usd: number) => void;
+  model?: string;
 }): Promise<z.infer<S>> {
   const api = getClient();
   let message: Anthropic.Beta.BetaMessage;
@@ -63,7 +64,7 @@ export async function askJson<S extends z.ZodType>(opts: {
     // Streaming, with a generous ceiling: thinking tokens count against max_tokens,
     // and a long paper produces a lot of JSON.
     const stream = api.beta.messages.stream({
-      model: modelFor(opts.job),
+      model: opts.model ?? modelFor(opts.job),
       max_tokens: 64000,
       // If the model declines for a policy reason, the API retries once on its default fallback model.
       betas: ["server-side-fallback-2026-07-01"],

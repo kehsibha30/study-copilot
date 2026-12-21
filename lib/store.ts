@@ -1,4 +1,7 @@
 import { BUCKET, db, listDocs, loadDoc, saveDoc, updateDoc } from "./db";
+import type { Working } from "./working";
+
+export type { Working };
 
 // All data lives in the study copilot's own Supabase project (tables papers, self_tests,
 // topic_doubts, usage; uploaded pages in the private "papers" bucket). See supabase/schema.sql.
@@ -15,12 +18,16 @@ export type Question = {
   page: number;
   markedAnswer: string | null;
   cutOff: boolean;
+  // Plain-text description of a figure, table, graph or picture options, stored so later steps need not re-read the page.
+  figureDescription?: string;
   // Two reads of the paper found different marks here, so the student is asked to pick (see crossCheckMarks).
   markDoubt?: boolean;
   // Added by the tagging step, so results can be grouped by subject and topic across papers.
   subject?: string;
   topic?: string;
 };
+
+export type Provenance = "book" | "calculation" | "two_ways" | "needs_check";
 
 export type KeyEntry = {
   answer: string | null;
@@ -29,6 +36,12 @@ export type KeyEntry = {
   // best: the cheap pair was doubtful and two strong solves agreed (decision 20 Nov 2026). Our best answer, not from a book.
   // unsure: the solves disagreed, or neither found an answer. Not counted.
   source: "printed" | "solved" | "best" | "unsure";
+  // Trust badge shown to the student. Older papers omit this; the UI derives it from source.
+  provenance?: Provenance;
+  // Kid-friendly working for the accepted answer.
+  working?: Working;
+  // When the solvers disagree, the competing short workings so a person can pick in 30 seconds.
+  competing?: Working[];
   // A parent entered this from the book. Outranks every other answer.
   book?: boolean;
   // Read from an answer key page the parent added. Outranks every AI answer; skips the AI cross-check.
@@ -36,6 +49,8 @@ export type KeyEntry = {
   // Reused from an earlier paper (saved answers). bankFrom: the title of the paper it came from.
   bank?: boolean;
   bankFrom?: string;
+  // A student or parent confirmed a "Needs a quick check" answer.
+  confirmed?: boolean;
   // Why the answer is in doubt, in plain words (shown to the parent).
   why?: string;
 };
@@ -130,6 +145,8 @@ export type Paper = {
 
   // Finished parts of the solving step, kept so a retry only redoes what is missing.
   solveParts?: Record<string, Record<string, string>>;
+  // Structured working for each finished solve part (question number -> working).
+  solveWork?: Record<string, Record<string, Working>>;
   key?: Record<string, KeyEntry>;
   notes?: MistakeNote[];
   ideas?: Idea[];

@@ -13,7 +13,7 @@ export function verdict(paper: Paper, q: Question): Verdict {
   if (q.type === "written") return "written";
   if (paper.reported.includes(q.n)) return "reported";
   const entry = paper.key?.[String(q.n)];
-  if (!entry || entry.source === "unsure" || !entry.answer) return "unsure";
+  if (!entry || entry.source === "unsure" || !entry.answer || entry.provenance === "needs_check") return "unsure";
   // If the AI's own solution disagrees with the printed key, do not count the question.
   const note = paper.notes?.find((x) => x.n === q.n);
   if (entry.source === "printed" && !entry.keyPage && !entry.bank && note?.aiAnswer && norm(note.aiAnswer) !== norm(entry.answer)) {

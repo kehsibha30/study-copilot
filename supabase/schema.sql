@@ -1,4 +1,6 @@
 -- Study copilot database (Supabase project "Study copilot", ap-south-1).
+-- 21 Dec 2026: solution steps, trust badges and figure descriptions live inside papers.data (jsonb).
+-- No new columns. Existing rows stay valid; missing fields are treated as older papers.
 -- Applied on 15 Nov 2026 as migration study_copilot_initial. Run again safely: every statement is idempotent.
 -- One family's data. Only the app's server (secret key) reads or writes.
 -- RLS is on with no policies, so the public (publishable) key can read nothing.

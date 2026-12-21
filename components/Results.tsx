@@ -16,6 +16,8 @@ export default function Results({ paper, onChange }: { paper: PaperView; onChang
   const reported = of("reported");
   const skipped = of("skipped");
   const written = of("written");
+  const needsCheck = paper.questions.filter((q) => q.provenance === "needs_check" || (q.verdict === "unsure" && (q.competing?.length ?? 0) > 0));
+  const everyMcq = paper.questions.filter((q) => q.type === "mcq");
 
   async function report(n: number, on: boolean) {
     setError(null);
@@ -93,6 +95,22 @@ export default function Results({ paper, onChange }: { paper: PaperView; onChang
     }
   }
 
+  async function confirmAnswer(n: number, answer: string) {
+    setError(null);
+    try {
+      const res = await fetch(`/api/papers/${paper.id}/confirm`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ n, answer }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error);
+      onChange(data.paper);
+    } catch (e) {
+      setError(e instanceof Error && e.message ? e.message : "That did not go through. Try again.");
+    }
+  }
+
   async function bookSays(n: number, answer: string) {
     setError(null);
     try {
@@ -140,7 +158,7 @@ export default function Results({ paper, onChange }: { paper: PaperView; onChang
         <p className="lede">
           You got {s.correct} of {s.counted} right
           {s.skipped > 0 && `, and skipped ${s.skipped}`}.
-          {s.unsure > 0 && ` ${s.unsure} ${s.unsure === 1 ? "question was" : "questions were"} not counted because we could not be sure of the answer.`}
+          {s.unsure > 0 && ` ${s.unsure} ${s.unsure === 1 ? "question needs" : "questions need"} a quick check because we could not be sure of the answer.`}
         </p>
         {paper.regroupOffer && (
           <div className="notice" style={{ marginTop: 12 }}>
@@ -192,7 +210,7 @@ export default function Results({ paper, onChange }: { paper: PaperView; onChang
             </p>
             {idea.questions.map((n) => {
               const q = byN.get(n);
-              return q ? <Mistake key={n} q={q} paper={paper} /> : null;
+              return q ? <Mistake key={n} q={q} paper={paper} onConfirm={confirmAnswer} /> : null;
             })}
           </div>
         </details>
@@ -217,7 +235,20 @@ export default function Results({ paper, onChange }: { paper: PaperView; onChang
       </div>
 
       <div>
-        {unsure.length > 0 && (
+        {needsCheck.length > 0 && (
+          <div className="card">
+            <h3 style={{ marginBottom: 8 }}>Needs a quick check ({needsCheck.length})</h3>
+            <p className="muted" style={{ marginBottom: 12 }}>
+              Two workings do not agree, so these are not counted yet. Read the short steps, pick the answer that is right, and it is saved.
+            </p>
+            <div className="stack">
+              {needsCheck.map((q) => (
+                <NeedsCheck key={q.n} q={q} paper={paper} onConfirm={confirmAnswer} />
+              ))}
+            </div>
+          </div>
+        )}
+        {unsure.length > 0 && needsCheck.length === 0 && (
           <details className="quiet">
             <summary>Not counted ({unsure.length})</summary>
             <div className="inner stack">
@@ -301,14 +332,23 @@ export default function Results({ paper, onChange }: { paper: PaperView; onChang
             </div>
           </details>
         )}
+        <details className="quiet" open>
+          <summary>Every question, with the working</summary>
+          <div className="inner stack">
+            <p className="muted">Open a question to see the steps, even if you got it right.</p>
+            {everyMcq.map((q) => (
+              <QuestionWorking key={q.n} q={q} paper={paper} onConfirm={confirmAnswer} />
+            ))}
+          </div>
+        </details>
         <details className="quiet">
           <summary>How this was checked</summary>
           <div className="inner stack muted">
             <p>
               {paper.hasPrintedKey
-                ? "Your answers were compared with the answer key printed on the paper."
-                : "This paper has no answer key, so the AI solved every question twice, in two different ways. A question counts only when both solutions agree. Where your answer and ours differ, a stronger AI looks again, and any answer it gives is marked Our best answer."}{" "}
-              The AI can still be wrong. A parent can check the doubtful answers against the book (below), and the book always wins.
+                ? "Your answers were compared with the answer key printed on the paper. The working is still written out so you can check the method."
+                : "This paper has no answer key, so each question was worked out with steps. Calculations are checked in code. Other answers are solved independently by two different AI families when Gemini is set up. A question that still disagrees is marked Needs a quick check."}{" "}
+              A parent can check any answer against the book, and the book always wins.
             </p>
             <p>AI cost for this paper: ${paper.costUsd.toFixed(2)}</p>
           </div>
@@ -366,16 +406,84 @@ function Line({ q, paper, note }: { q: QuestionView; paper: PaperView; note?: st
     <div>
       <Meta q={q} paper={paper} />
       <div>{q.text}</div>
+      {q.trustBadge && <span className={`badge ${q.provenance ?? ""}`}>{q.trustBadge}</span>}
       {note && <div className="muted tiny" style={{ marginTop: 4 }}>{note}</div>}
+      <WorkingBlock q={q} open />
     </div>
   );
 }
 
-function Mistake({ q, paper }: { q: QuestionView; paper: PaperView }) {
+function WorkingBlock({ q, open }: { q: QuestionView; open?: boolean }) {
+  const steps = q.working?.steps ?? [];
+  if (steps.length === 0 && !q.figureDescription) return null;
+  return (
+    <details className="working" open={open}>
+      <summary>How this was worked out</summary>
+      {q.figureDescription && <p className="muted tiny">Figure: {q.figureDescription}</p>}
+      {steps.length > 0 && (
+        <ol className="steps">
+          {steps.map((step, i) => (
+            <li key={i}>{step}</li>
+          ))}
+        </ol>
+      )}
+    </details>
+  );
+}
+
+function NeedsCheck({ q, paper, onConfirm }: { q: QuestionView; paper: PaperView; onConfirm: (n: number, answer: string) => void }) {
+  const sides = (q.competing && q.competing.length > 0 ? q.competing : q.working ? [q.working] : []).slice(0, 2);
+  return (
+    <div className="needs">
+      <Meta q={q} paper={paper} />
+      {q.trustBadge && <span className="badge needs_check">{q.trustBadge}</span>}
+      <div className="qtext">{q.text}</div>
+      <div className="sides">
+        {sides.map((w, i) => (
+          <div key={i} className="sidebox">
+            <p className="tiny muted">Working {i + 1}{w.matchedOption ? ` · option ${w.matchedOption}` : ""}</p>
+            <ol className="steps">
+              {(w.steps.length > 0 ? w.steps : [w.short]).map((step, j) => (
+                <li key={j}>{step}</li>
+              ))}
+            </ol>
+          </div>
+        ))}
+      </div>
+      <div className="row" style={{ marginTop: 8, gap: 8 }}>
+        <span className="muted tiny">This is the right answer:</span>
+        {q.options.map((o) => (
+          <button key={o.label} type="button" className="btn ghost" style={{ padding: "4px 12px" }} title={o.text} onClick={() => onConfirm(q.n, o.label)}>
+            {o.label}
+          </button>
+        ))}
+      </div>
+    </div>
+  );
+}
+
+function QuestionWorking({ q, paper, onConfirm }: { q: QuestionView; paper: PaperView; onConfirm: (n: number, answer: string) => void }) {
+  if (q.provenance === "needs_check") return <NeedsCheck q={q} paper={paper} onConfirm={onConfirm} />;
+  return (
+    <details className="quiet">
+      <summary>
+        Question {q.n}
+        {q.trustBadge ? ` · ${q.trustBadge}` : ""}
+        {q.verdict === "wrong" ? " · missed" : q.verdict === "correct" ? " · right" : ""}
+      </summary>
+      <div className="inner">
+        <Mistake q={q} paper={paper} onConfirm={onConfirm} compact />
+      </div>
+    </details>
+  );
+}
+
+function Mistake({ q, paper, onConfirm, compact }: { q: QuestionView; paper: PaperView; onConfirm: (n: number, answer: string) => void; compact?: boolean }) {
   const mine = paper.answers[String(q.n)];
   return (
-    <div className="mistake">
-      <Meta q={q} paper={paper} />
+    <div className={compact ? "" : "mistake"}>
+      {!compact && <Meta q={q} paper={paper} />}
+      {q.trustBadge && <span className={`badge ${q.provenance ?? ""}`}>{q.trustBadge}</span>}
       <div className="qtext">{q.text}</div>
       {q.options.map((o) => {
         const isMine = o.label === mine;
@@ -385,12 +493,13 @@ function Mistake({ q, paper }: { q: QuestionView; paper: PaperView }) {
             <span>{o.label}.</span>
             <span>{o.text}</span>
             {isMine && <span className="tag">You chose this</span>}
-            {isRight && <span className="tag">{q.keySource === "best" ? "Our best answer" : "Right answer"}</span>}
+            {isRight && <span className="tag">Right answer</span>}
           </div>
         );
       })}
-      {q.keySource === "best" && <p className="muted tiny" style={{ marginTop: 6 }}>Our best answer, worked out by the AI, not taken from your book. A parent can check it against the book at the bottom of this page.</p>}
       {q.whyTempting && <p className="why">Why {mine} looks right: {q.whyTempting}</p>}
+      <WorkingBlock q={q} open={q.verdict === "wrong" || !compact} />
+      {q.provenance === "needs_check" && <NeedsCheck q={q} paper={paper} onConfirm={onConfirm} />}
     </div>
   );
 }

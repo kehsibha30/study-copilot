@@ -1,13 +1,18 @@
 import { z } from "zod";
 import type Anthropic from "@anthropic-ai/sdk";
 import { askJson, RefusalError, StepError } from "./claude";
+import { askModelJson } from "./ask";
 import { norm } from "./grade";
 import { pageOf, pagesOf } from "./pages";
-import { bothSplit, combinedParts, matchKeyPage } from "./keycore";
+import { combinedParts, matchKeyPage } from "./keycore";
 import { lookupBank, mayFeedBank, saveToBank } from "./bank";
 import { mergeSameQuestion } from "./merge";
 import { appUrl, INTERNAL_HEADER, internalToken } from "./auth";
 import { STALE_MS, listPapers, loadPaper, readUpload, updatePaper, updatePaperIf, type Idea, type KeyEntry, type MistakeNote, type Paper, type Question, type StepName } from "./store";
+import { WorkingBatchSchema, parseWorkingBatch, type Working } from "./working";
+import { proveWorking } from "./verify";
+import { crossFamilyReady, type Job } from "./models";
+import { decideAiAnswer, needsEscalation, shouldRecheck, type FamilySolve } from "./consensus";
 
 type Content = Anthropic.Beta.BetaContentBlockParam[];
 
@@ -32,7 +37,7 @@ export function nextStep(p: Paper): StepName | null {
   if (!p.questions) return "read";
   // Poor pages: nothing is spent on solving until the student chooses to carry on (submitting also carries on).
   if (!p.key) return p.qualityHold === "waiting" ? null : "solve";
-  // The strong re-check only runs once the student's answers are in, so it looks only at questions that matter.
+  // After the student submits, every AI-only answer is checked again, including ones he happened to match.
   if (p.answersSubmitted && !p.rechecked && !p.analysed) return "recheck";
   // Tagging runs just before the mistakes are grouped, so a paper nobody finishes costs nothing extra.
   if (p.answersSubmitted && !p.analysed) return p.tagged ? "analyse" : "tag";
@@ -42,7 +47,7 @@ export function nextStep(p: Paper): StepName | null {
 const LABELS: Record<StepName, string> = {
   read: "Reading your paper and finding the questions",
   solve: "Working out the answers",
-  recheck: "Double-checking the answers we were unsure about",
+  recheck: "Checking every answer that did not come from a key",
   tag: "Sorting the questions by subject and topic",
   analyse: "Grouping your mistakes by idea",
 };
@@ -157,6 +162,7 @@ const ReadSchema = z.object({
       text: z.string(),
       options: z.array(z.object({ label: z.string(), text: z.string() })),
       has_figure: z.boolean(),
+      figure_description: z.string().optional().nullable(),
       page: z.number(),
       marked_answer: z.string().nullable(),
       cut_off: z.boolean(),
@@ -176,9 +182,10 @@ For each question:
 - n: the question number printed on the paper.
 - section: the subject or section heading it sits under (for example "Physics"). Use "" if there is none.
 - type: "mcq" if it has options to choose from, otherwise "written".
-- text: the full question, word for word. Write maths in plain text (x^2, 3/4, 10^-5, sqrt(2)). If a figure, table or graph is part of the question, do not describe it; just set has_figure.
+- text: the full question, word for word. Write maths in plain text (x^2, 3/4, 10^-5, sqrt(2)). If a figure, table or graph is part of the question, still copy the printed words.
 - options: each option's label exactly as printed, without brackets or dots ("1", "2" or "A", "B"), and its text. If an option is a picture, use the text "(picture)". Empty list for written questions.
 - has_figure: true if the question or any option depends on a figure, diagram, table or graph.
+- figure_description: if has_figure is true, describe the figure, graph, table or picture options in plain words a later solver can use (shapes, labels, arrows, readings, which option is which). Otherwise "".
 - page: the page (or photo) number it is on, counting from 1.
 - marked_answer: the option label the student has marked on the paper for this question (a tick, a circle, a filled bubble, a handwritten letter or number next to it, or highlighter pen over one option). null if nothing is marked or you are not sure. A smear of highlighter that runs across several options or several questions is not an answer. Do not guess.
 - cut_off: true if part of the question or its options is cut off, covered or too blurry to read fully.
@@ -220,6 +227,7 @@ async function readPaper(paper: Paper) {
       text: q.text.trim(),
       options: type === "mcq" ? options : [],
       hasFigure: q.has_figure,
+      figureDescription: q.figure_description?.trim() || undefined,
       page: q.page,
       markedAnswer: type === "mcq" && options.some((o) => o.label === marked) ? marked : null,
       cutOff: q.cut_off,
@@ -329,7 +337,7 @@ export async function applyKeyPage(id: string): Promise<string> {
       p.printedKey[n] = label;
       if (p.key) {
         if (p.key[n]?.book) continue;
-        p.key[n] = { answer: label, source: "printed", keyPage: true };
+        p.key[n] = { answer: label, source: "printed", keyPage: true, provenance: "book", working: p.key[n]?.working };
         const note = p.notes?.find((x) => x.n === Number(n));
         if (note) {
           delete note.disputed;
@@ -435,26 +443,104 @@ async function crossCheckMarks(id: string): Promise<void> {
 
 // ---------- step 2: answer key (printed if the paper has one, otherwise solved twice) ----------
 
-const SolveSchema = z.object({
-  answers: z.array(z.object({ n: z.number(), answer: z.string().nullable() })),
-});
+const SOLVE_A = "Work out your own answer to each one first, with the steps, then find the option that matches it.";
+const SOLVE_B = "For each one, test every option against the question and rule out the ones that cannot be right. Still write the steps.";
 
-// Two different ways in, so that two matching answers mean something.
-const SOLVE_A = "Work out your own answer to each one first, then find the option that matches it.";
-const SOLVE_B = "For each one, test every option against the question and rule out the ones that cannot be right.";
+function questionBrief(q: Question) {
+  const options = q.options.map((o) => `  ${o.label}. ${o.text}`).join("\n");
+  const figure = q.figureDescription ? `\nFigure: ${q.figureDescription}` : q.hasFigure ? "\nThis question has a figure on the page. Read it carefully." : "";
+  return `Question ${q.n}${q.section ? ` [${q.section}]` : ""}:\n${q.text}${figure}\nOptions:\n${options}`;
+}
 
 function solvePrompt(qs: Question[], approach: string, extra = "") {
-  return `Using the paper above, work out the correct option for these questions: ${qs.map((q) => q.n).join(", ")}.
+  return `Using the paper above, work out these questions. Do not give a bare option letter.
 
 ${approach}
 Read any figure from the page itself.${extra}
 The pages may carry a student's own ticks, circles or highlighter. Those are the student's answers and may be wrong. Take no account of them.
 
+Questions:
+${qs.map(questionBrief).join("\n\n")}
+
 For each question give:
 - n: the question number.
-- answer: the label of the correct option exactly as printed, without brackets ("1", "2" or "A", "B"). Use null if the question cannot be answered from the page (unreadable, cut off, no correct option, or more than one correct option).
+- question_type: numeric, combined, assertion_reason, match, multi_statement, figure, recall, or other.
+- steps: 3 to 7 short steps a Class 8 or 9 student can follow. Plain sentences. Maths in plain text. Never skip the working.
+- computed_answer: your own answer in words or a number, before you look at the options. For a calculation, include the unit.
+- expression: for a calculation, the expression to evaluate (for example "12/3" or "2*3.14*7"). Otherwise null.
+- unit: the unit of that result, or null.
+- option_checks: for every option, label and ok true or false.
+- statement_checks: for assertion-reason, match or multi-statement, each atomic statement with id (A, R, 1, 2, explain) and ok true or false.
+- match_pairs: for match-the-following, each pair {left, right}. Otherwise an empty list.
+- matched_option: the option label that matches your working, without brackets.
+- confidence: high, medium or low.
+- figure_note: one sentence saying what you read in the figure, or null.
 
-Give only the question numbers and answers.`;
+Never invent a figure or an option that is not on the page.`;
+}
+
+function familyOf(job: Job): Working["family"] {
+  if (job === "solve_cross") return crossFamilyReady() ? "gemini" : "fallback";
+  if (job === "escalate" || job === "recheck") return "escalate";
+  return "claude";
+}
+
+function chunkQuestions(qs: Question[], size: number): Question[][] {
+  const out: Question[][] = [];
+  for (let i = 0; i < qs.length; i += size) out.push(qs.slice(i, i + size));
+  return out;
+}
+
+async function blocksFor(paper: Paper, qs: Question[], cache = false): Promise<Content> {
+  const focused = qs.some((q) => q.hasFigure || q.options.some((o) => /^\(?picture\)?$/i.test(o.text.trim())));
+  if (!focused) return paperBlocks(paper, cache);
+  try {
+    const pages = [...new Set(qs.flatMap((q) => (q.cutOff ? [q.page, q.page + 1] : [q.page])))];
+    const blocks = await pagesOf(paper, pages);
+    return blocks.length > 0 ? blocks : paperBlocks(paper, cache);
+  } catch (error) {
+    console.error(`[paper ${paper.id}] could not cut out pages; sending the whole paper`, error);
+    return paperBlocks(paper, cache);
+  }
+}
+
+async function runWorkingPass(
+  paper: Paper,
+  qs: Question[],
+  job: Job,
+  name: string,
+  approach: string,
+  extra = ""
+): Promise<Map<number, Working>> {
+  const got = new Map<number, Working>();
+  if (qs.length === 0) return got;
+  try {
+    const out = await askModelJson({
+      paperId: paper.id,
+      job,
+      step: name,
+      schema: WorkingBatchSchema,
+      effort: "high",
+      content: [...(await blocksFor(paper, qs, job === "solve")), { type: "text", text: solvePrompt(qs, approach, extra) }],
+    });
+    for (const working of parseWorkingBatch(out, familyOf(job))) {
+      if (qs.some((q) => q.n === working.n)) got.set(working.n, working);
+    }
+  } catch (error) {
+    if (!(error instanceof RefusalError)) throw error;
+    console.error(`[paper ${paper.id}] ${name} declined (${error.category ?? "no category"})`);
+  }
+  return got;
+}
+
+function proofsFrom(qs: Question[], found: Map<number, Working>, family: Working["family"]): Map<number, FamilySolve> {
+  const out = new Map<number, FamilySolve>();
+  for (const q of qs) {
+    const working = found.get(q.n);
+    if (!working) continue;
+    out.set(q.n, { family, proof: proveWorking(q, working) });
+  }
+  return out;
 }
 
 async function solvePaper(paper: Paper) {
@@ -463,180 +549,159 @@ async function solvePaper(paper: Paper) {
   const printed = paper.printedKey ?? {};
   const key: Record<string, KeyEntry> = {};
   for (const q of mcq) {
-    if (printed[String(q.n)]) key[String(q.n)] = { answer: printed[String(q.n)], source: "printed", ...(paper.keyFiles?.length ? { keyPage: true } : {}) };
+    if (printed[String(q.n)]) {
+      key[String(q.n)] = { answer: printed[String(q.n)], source: "printed", provenance: "book", ...(paper.keyFiles?.length ? { keyPage: true } : {}) };
+    }
   }
-  // Answers a person or a key vouched for on an earlier paper are reused before any AI is paid for.
   const needing = mcq.filter((q) => !printed[String(q.n)]);
   try {
     const saved = await lookupBank(needing);
     for (const q of needing) {
       const hit = saved.get(q.n);
-      if (hit) key[String(q.n)] = { answer: hit.label, source: "printed", bank: true, bankFrom: hit.from };
+      if (hit) key[String(q.n)] = { answer: hit.label, source: "printed", provenance: "book", bank: true, bankFrom: hit.from };
     }
   } catch (error) {
     console.error(`[paper ${paper.id}] saved answers could not be looked up`, error);
   }
+
+  const keyed = mcq.filter((q) => key[String(q.n)]);
   const toSolve = mcq.filter((q) => !key[String(q.n)]);
+  const twoFamilies = crossFamilyReady();
+  const work: Record<string, Record<string, Working>> = { ...(paper.solveWork ?? {}) };
+
+  const runChunks = async (qs: Question[], job: Job, prefix: string, approach: string, size: number) => {
+    const chunks = chunkQuestions(qs, size);
+    const found = new Map<number, Working>();
+    for (let i = 0; i < chunks.length; i++) {
+      const name = `${prefix}-${i + 1}`;
+      if (work[name]) {
+        for (const [n, w] of Object.entries(work[name])) found.set(Number(n), w);
+        continue;
+      }
+      await updatePaper(paper.id, (p) => {
+        if (p.running) p.running.label = `Working out the answers with steps (${prefix} ${i + 1} of ${chunks.length})`;
+      });
+      const part = await runWorkingPass(paper, chunks[i], job, name, approach);
+      const stored: Record<string, Working> = {};
+      for (const [n, w] of part) {
+        found.set(n, w);
+        stored[String(n)] = w;
+      }
+      work[name] = stored;
+      await updatePaper(paper.id, (p) => {
+        p.solveWork = work;
+      });
+    }
+    return found;
+  };
+
+  // Even when a key is present, write working so the student can check the method.
+  if (keyed.length > 0) {
+    const figures = keyed.filter((q) => q.hasFigure);
+    const text = keyed.filter((q) => !q.hasFigure);
+    const keyedWork = new Map<number, Working>([
+      ...(await runChunks(text, "solve", "work-key-text", SOLVE_A, 8)),
+      ...(await runChunks(figures, figures.length ? "solve_figure" : "solve", "work-key-fig", SOLVE_A, 3)),
+    ]);
+    for (const q of keyed) {
+      const w = keyedWork.get(q.n);
+      if (w && key[String(q.n)]) key[String(q.n)] = { ...key[String(q.n)], working: proveWorking(q, w).working };
+    }
+  }
 
   if (toSolve.length > 0) {
-    const chunks: Question[][] = [];
-    for (let i = 0; i < toSolve.length; i += 20) chunks.push(toSolve.slice(i, i + 20));
-    const blocks = await paperBlocks(paper, true);
-    const tasks = chunks.flatMap((qs, i) => [
-      { qs, pass: "a" as const, name: `solve-a-${i + 1}`, approach: SOLVE_A },
-      { qs, pass: "b" as const, name: `solve-b-${i + 1}`, approach: SOLVE_B },
-    ]);
-    // Parts finished on an earlier attempt are kept; only the missing ones are run.
-    const parts: Record<string, Record<string, string>> = { ...(paper.solveParts ?? {}) };
-    const progress = async () =>
-      await updatePaper(paper.id, (p) => {
-        p.solveParts = parts;
-        if (p.running) {
-          p.running.label = `Solving each question twice to be sure (${Object.keys(parts).length} of ${tasks.length} parts done)`;
-        }
-      });
-    const run = async (t: (typeof tasks)[number]) => {
-      const got: Record<string, string> = {};
-      try {
-        const out = await askJson({
-          paperId: paper.id,
-          job: "solve",
-          step: t.name,
-          schema: SolveSchema,
-          effort: "high",
-          content: [...blocks, { type: "text", text: solvePrompt(t.qs, t.approach) }],
-        });
-        for (const a of out.answers) {
-          const label = norm(a.answer);
-          const q = t.qs.find((x) => x.n === a.n);
-          if (q && q.options.some((o) => o.label === label)) got[String(a.n)] = label;
-        }
-      } catch (error) {
-        // If the AI declines one part, those questions simply stay "not counted". Other failures stop the step.
-        if (!(error instanceof RefusalError)) throw error;
-        console.error(`[paper ${paper.id}] ${t.name} declined (${error.category ?? "no category"})`);
-      }
-      parts[t.name] = got;
-      await progress();
-    };
-    const queue = tasks.filter((t) => !parts[t.name]);
-    // The first call goes alone so the paper is stored once; the rest then reuse it at a tenth of the price.
-    const first = queue.shift();
-    if (first) await run(first);
-    const worker = async () => {
-      for (let t = queue.shift(); t; t = queue.shift()) await run(t);
-    };
-    await Promise.all(Array.from({ length: Math.min(4, queue.length) }, worker));
+    const figures = toSolve.filter((q) => q.hasFigure);
+    const text = toSolve.filter((q) => !q.hasFigure);
+    const firstJob: Job = "solve";
+    const figureJob: Job = "solve_figure";
+    const aText = await runChunks(text, firstJob, "solve-a-text", SOLVE_A, 8);
+    const aFig = await runChunks(figures, figureJob, "solve-a-fig", SOLVE_A, 1);
+    const aFound = new Map<number, Working>([...aText, ...aFig]);
+    const bJob: Job = twoFamilies ? "solve_cross" : "solve";
+    const bText = await runChunks(text, bJob, "solve-b-text", SOLVE_B, 8);
+    const bFig = await runChunks(figures, twoFamilies ? "solve_cross" : figureJob, "solve-b-fig", SOLVE_B, 1);
+    const bFound = new Map<number, Working>([...bText, ...bFig]);
+    const aProofs = proofsFrom(toSolve, aFound, "claude");
+    const bProofs = proofsFrom(toSolve, bFound, twoFamilies ? "gemini" : "fallback");
 
-    const found = { a: new Map<number, string>(), b: new Map<number, string>() };
-    for (const t of tasks) {
-      for (const [n, label] of Object.entries(parts[t.name] ?? {})) found[t.pass].set(Number(n), label);
-    }
+    const escalateQs = toSolve.filter((q) => needsEscalation({ a: aProofs.get(q.n) ?? null, b: bProofs.get(q.n) ?? null, hasFigure: q.hasFigure }));
+    const eFound = escalateQs.length > 0 ? await runChunks(escalateQs, "escalate", "solve-esc", SOLVE_A, 4) : new Map<number, Working>();
+    const eProofs = proofsFrom(escalateQs, eFound, "escalate");
 
     for (const q of toSolve) {
-      const a = found.a.get(q.n);
-      const b = found.b.get(q.n);
-      key[String(q.n)] =
-        a && a === b
-          ? { answer: a, source: "solved" }
-          : a && b && bothSplit(q, a, b)
-            ? { answer: null, source: "unsure", why: "Two answers can both be argued here, so it is not counted." }
-            : { answer: null, source: "unsure" };
+      key[String(q.n)] = decideAiAnswer({
+        a: aProofs.get(q.n) ?? null,
+        b: bProofs.get(q.n) ?? null,
+        escalate: eProofs.get(q.n) ?? null,
+        twoFamilies,
+      });
     }
   }
 
   await updatePaper(paper.id, (p) => {
     p.key = key;
+    p.solveWork = work;
   });
 }
 
-// ---------- step 2b: strong re-check of the answers that matter and are doubtful ----------
-// Decision 20 Nov 2026. The cheap pair (Haiku, twice) can agree on a wrong answer: on one paper it did so for
-// question 15 (a candle in front of a thick mirror) and question 4 (a picture option). So once the student's
-// answers are in, only the questions where it matters are solved again by the stronger model:
-//   - no answer was found by the cheap pair, or
-//   - the student's answer differs from the cheap key.
-// A question changes only when two strong solves (different approaches) agree; otherwise it stays "not counted".
-// Hard cap on spend per paper, so a bad paper cannot run away. Printed keys are never touched here.
+// ---------- step 2b: check every AI-only answer, including ones the student happened to match ----------
+// The old re-check only looked where the student disagreed with the cheap key. A wrong key that matched a
+// wrong student answer was never seen again. Printed keys are never touched here.
 
 const RECHECK_CAP_USD = 0.25;
-const RECHECK_MAX_QUESTIONS = 12;
 const RECHECK_EXTRA = "\nOptions may be drawn as pictures (flipped, mirrored or rotated text and shapes). Read those from the page itself, and check each one carefully.";
 
 async function recheckPaper(paper: Paper) {
   const key: Record<string, KeyEntry> = { ...(paper.key ?? {}) };
-  const candidates = (paper.questions ?? [])
-    .filter((q) => {
-      if (q.type !== "mcq" || q.options.length < 2 || paper.reported.includes(q.n)) return false;
-      const entry = key[String(q.n)];
-      if (entry?.source === "printed") return false;
-      const mine = norm(paper.answers[String(q.n)]);
-      if (!mine) return false;
-      return !entry?.answer || norm(entry.answer) !== mine;
-    })
-    // Questions with no answer at all first, then the ones where the student and the cheap key differ.
-    .sort((a, b) => Number(Boolean(key[String(a.n)]?.answer)) - Number(Boolean(key[String(b.n)]?.answer)))
-    .slice(0, RECHECK_MAX_QUESTIONS);
+  const candidates = (paper.questions ?? []).filter((q) => {
+    if (q.type !== "mcq" || q.options.length < 2 || paper.reported.includes(q.n)) return false;
+    return shouldRecheck(key[String(q.n)]);
+  });
 
   let spent = 0;
   if (candidates.length > 0) {
-    // Only the pages the questions sit on (and the next page when a question is cut off), not the whole paper.
-    // If a page cannot be cut out, the whole paper is sent instead.
-    let blocks: Content;
-    try {
-      const pages = [...new Set(candidates.flatMap((q) => (q.cutOff ? [q.page, q.page + 1] : [q.page])))];
-      blocks = await pagesOf(paper, pages);
-      if (blocks.length === 0) blocks = await paperBlocks(paper);
-    } catch (error) {
-      console.error(`[paper ${paper.id}] could not cut out pages for the re-check; sending the whole paper`, error);
-      blocks = await paperBlocks(paper);
-    }
-    const solve = async (qs: Question[], approach: string, name: string) => {
-      const got = new Map<number, string>();
+    const found = new Map<number, Working>();
+    const chunks = chunkQuestions(candidates, 6);
+    for (let i = 0; i < chunks.length && spent < RECHECK_CAP_USD; i++) {
       try {
-        const out = await askJson({
+        const out = await askModelJson({
           paperId: paper.id,
           job: "recheck",
-          step: name,
-          schema: SolveSchema,
+          step: `recheck-${i + 1}`,
+          schema: WorkingBatchSchema,
           effort: "high",
-          content: [...blocks, { type: "text", text: solvePrompt(qs, approach, RECHECK_EXTRA) }],
+          content: [...(await blocksFor(paper, chunks[i])), { type: "text", text: solvePrompt(chunks[i], SOLVE_A, RECHECK_EXTRA) }],
           onCost: (usd) => {
             spent += usd;
           },
         });
-        for (const a of out.answers) {
-          const label = norm(a.answer);
-          const q = qs.find((x) => x.n === a.n);
-          if (q && q.options.some((o) => o.label === label)) got.set(q.n, label);
-        }
+        for (const working of parseWorkingBatch(out, "escalate")) found.set(working.n, working);
       } catch (error) {
-        // Declined: those questions keep what the cheap pair gave.
         if (!(error instanceof RefusalError)) throw error;
-        console.error(`[paper ${paper.id}] ${name} declined (${error.category ?? "no category"})`);
+        console.error(`[paper ${paper.id}] recheck-${i + 1} declined (${error.category ?? "no category"})`);
       }
-      return got;
-    };
-    const addCost = async () =>
-      await updatePaper(paper.id, (p) => {
-        p.cost.usd = Number((p.cost.usd + spent).toFixed(5));
-        p.cost.calls += 1;
-      });
-
-    const a = await solve(candidates, SOLVE_A, "recheck-a");
-    await addCost();
-    const before = spent;
-    spent = 0;
-    // Only the ones where the strong answer differs from the cheap key (or the cheap pair had none) need a second strong solve.
-    const differ = candidates.filter((q) => a.has(q.n) && a.get(q.n) !== norm(key[String(q.n)]?.answer));
-    let b = new Map<number, string>();
-    if (differ.length > 0 && before < RECHECK_CAP_USD) {
-      b = await solve(differ, SOLVE_B, "recheck-b");
-      await addCost();
     }
-    for (const q of differ) {
-      const answer = a.get(q.n)!;
-      key[String(q.n)] = b.get(q.n) === answer ? { answer, source: "best" } : { answer: null, source: "unsure" };
+    await updatePaper(paper.id, (p) => {
+      p.cost.usd = Number((p.cost.usd + spent).toFixed(5));
+      p.cost.calls += 1;
+    });
+
+    for (const q of candidates) {
+      const working = found.get(q.n);
+      if (!working) continue;
+      const proof = proveWorking(q, working);
+      const current = key[String(q.n)];
+      const previous: FamilySolve | null = current?.working
+        ? { family: current.working.family, proof: proveWorking(q, current.working) }
+        : current?.answer
+          ? { family: "claude", proof: { label: current.answer, byCalculation: current.provenance === "calculation", byLogic: false, working: current.working ?? working } }
+          : null;
+      key[String(q.n)] = decideAiAnswer({
+        a: previous,
+        b: { family: "escalate", proof },
+        escalate: { family: "escalate", proof },
+        twoFamilies: true,
+      });
     }
   }
 
@@ -794,21 +859,27 @@ async function ownAnswers(paper: Paper, wrong: Question[]): Promise<Map<number, 
     const entry = paper.key?.[String(q.n)];
     if ((entry?.source === "solved" || entry?.source === "best") && entry.answer) own.set(q.n, norm(entry.answer));
   }
-  for (let i = 0; i < printed.length; i += 20) {
-    const qs = printed.slice(i, i + 20);
+  for (const q of printed) {
+    const stored = paper.key?.[String(q.n)]?.working;
+    const label = stored ? proveWorking(q, stored).label : null;
+    if (label) own.set(q.n, label);
+  }
+  const missing = printed.filter((q) => !own.has(q.n));
+  for (let i = 0; i < missing.length; i += 8) {
+    const qs = missing.slice(i, i + 8);
     try {
       const out = await askJson({
         paperId: paper.id,
         job: "solve",
-        step: `own-answer-${i / 20 + 1}`,
-        schema: SolveSchema,
+        step: `own-answer-${i / 8 + 1}`,
+        schema: WorkingBatchSchema,
         effort: "high",
         content: [...(await paperBlocks(paper)), { type: "text", text: solvePrompt(qs, SOLVE_A) }],
       });
-      for (const a of out.answers) {
-        const label = norm(a.answer);
-        const q = qs.find((x) => x.n === a.n);
-        if (q && q.options.some((o) => o.label === label)) own.set(q.n, label);
+      for (const working of parseWorkingBatch(out, "claude")) {
+        const q = qs.find((x) => x.n === working.n);
+        const label = q ? proveWorking(q, working).label : null;
+        if (q && label) own.set(q.n, label);
       }
     } catch (error) {
       // If this check is declined the printed key stands on its own, as it does for a question the AI cannot answer.

@@ -7,7 +7,8 @@ type Content = Anthropic.Beta.BetaContentBlockParam[];
 // Only the one page a question sits on, so a small job does not pay to re-read the whole paper.
 // Returns nothing for questions that do not depend on a figure.
 export async function pageOf(paper: Paper, q: Question): Promise<Content> {
-  if (!q.hasFigure) return [];
+  const pictureOption = q.options.some((o) => /^\(?picture\)?$/i.test(o.text.trim()));
+  if (!q.hasFigure && !pictureOption) return [];
   const first = paper.files[0];
   if (!first) return [];
   if (first.mime === "application/pdf") {
